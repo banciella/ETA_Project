@@ -1,0 +1,8 @@
+project:
+  name: ETA
+architecture:
+  streaming: Kafka
+  processing: Spark
+  storage: MinIO
+status:
+  phase: agent_development
