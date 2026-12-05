@@ -1,0 +1,6 @@
+# Copie para C:\Users\<seu_usuario>\.wslconfig e rode no PowerShell:  wsl --shutdown
+# Limita a RAM que o Docker (WSL2) pode usar, pra o Windows não travar no notebook de 8 GB.
+[wsl2]
+memory=5GB
+processors=2
+swap=2GB

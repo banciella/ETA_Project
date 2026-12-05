@@ -1,0 +1,14 @@
+{
+  "region_name": "Sacomã / Ipiranga",
+  "bbox": {"min_lat": -23.630, "max_lat": -23.565, "min_lon": -46.630, "max_lon": -46.580},
+  "line_search_terms": ["SACOMA", "IPIRANGA"],
+  "explicit_lines": [],
+  "min_stops_in_region": 5,
+  "max_line_codes": 16,
+  "corridor_name_contains": ["TIRADENTES"],
+  "weather_points": [
+    {"name": "sacoma",   "lat": -23.6016, "lon": -46.6026},
+    {"name": "ipiranga", "lat": -23.5869, "lon": -46.6093}
+  ],
+  "stop_arrival_radius_m": 120
+}
