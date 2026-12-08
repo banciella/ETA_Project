@@ -39,7 +39,7 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
-      KAFKA_LOG_RETENTION_HOURS: 72                 # guarda 3 dias (dá pra reprocessar)
+      KAFKA_LOG_RETENTION_HOURS: 24                 # guarda 1 dia 
       KAFKA_HEAP_OPTS: "-Xmx512m -Xms256m"
       CLUSTER_ID: "4L6g3nShT-eMCtK--X86sw"   # id fixo do cluster (formato exigido pelo Kafka)
     volumes:
@@ -82,7 +82,7 @@ services:
 
   producer-positions:
     <<: *pipeline
-    command: ["python", "-m", "producers.run", "positions"]
+    command: ["python", "-m", "producers.run", "positions_city"]
 
   producer-predictions:
     <<: *pipeline

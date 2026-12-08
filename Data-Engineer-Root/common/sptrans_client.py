@@ -1,7 +1,7 @@
 """Cliente da API Olho Vivo (SPTrans).
 
 Detalhe importante: a autenticação é por COOKIE. Você faz um POST em
-/Login/Autenticar?token=..., a API responde `true` e devolve um cookie;
+/Login/Autenticar?token=..., a API responde "true" e devolve um cookie;
 as próximas chamadas precisam mandar esse cookie. Por isso usamos requests.Session.
 """
 import logging
@@ -19,7 +19,7 @@ class SPTransAuthError(RuntimeError):
 class SPTransClient:
     REAUTH_EVERY_S = 30 * 60
 
-    def __init__(self, token: str, base_url: str, session: requests.Session | None = None, timeout: float = 20.0):
+    def __init__(self, token: str, base_url: str, session: requests.Session | None = None, timeout: float = 30.0):
         if not token:
             raise SPTransAuthError("SPTRANS_TOKEN vazio. Preencha o .env.")
         self.token = token
@@ -71,6 +71,10 @@ class SPTransClient:
 
     def positions_by_line(self, line_code: int):
         return self._get("/Posicao/Linha", {"codigoLinha": line_code})
+
+    def positions_all(self):
+        """Posição de TODOS os ônibus da cidade numa chamada só (resposta de ~1,3 MB)."""
+        return self._get("/Posicao")
 
     def predictions_by_line(self, line_code: int):
         return self._get("/Previsao/Linha", {"codigoLinha": line_code})
