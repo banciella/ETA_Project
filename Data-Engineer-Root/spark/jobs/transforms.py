@@ -8,6 +8,12 @@ from schemas import ENVELOPE, POSITIONS_PAYLOAD, PREDICTIONS_PAYLOAD, WEATHER_PA
 SP_TZ = "America/Sao_Paulo"
 SP_BOUNDS = (-24.1, -23.3, -47.0, -46.3)  # caixa grosseira da cidade de SP
 
+# Janela aceita entre a chegada real e o horário que a SPTrans previu.
+# Sem ela, uma previsão cujo ônibus "passou sem ser visto" pelo GPS casava com a PASSAGEM SEGUINTE
+# do mesmo ônibus na mesma parada (~80 min depois), gerando erros falsos de -80 min.
+MATCH_BEFORE_PREDICTED = "15 MINUTES"  # chegou até 15 min ANTES do previsto
+MATCH_AFTER_PREDICTED = "20 MINUTES"   # chegou até 20 min DEPOIS do previsto
+
 
 def parse_envelope(kafka_df: DataFrame) -> DataFrame:
     """value (bytes) do Kafka -> colunas do envelope."""
@@ -105,7 +111,6 @@ def explode_weather(env_df: DataFrame) -> DataFrame:
 
 def detect_stop_arrivals(pings: DataFrame, stops: DataFrame, radius_m: float) -> DataFrame:
     """Rótulo (gabarito): quando o ônibus REALMENTE passou na parada.
-
     Cada ping de GPS é cruzado com as paradas da mesma linha. Pings perto da parada
     (<= radius_m) do mesmo ônibus, sem intervalo > 4 min, formam uma 'visita'
     (session window). Chegada = horário do ping mais próximo da parada.
@@ -127,7 +132,12 @@ def detect_stop_arrivals(pings: DataFrame, stops: DataFrame, radius_m: float) ->
 
 def join_predictions_with_arrivals(preds: DataFrame, arrivals: DataFrame) -> DataFrame:
     """Join de rótulo atrasado: a previsão chega AGORA, a chegada real só minutos
-    depois. O Spark guarda as previsões em estado até a chegada aparecer (até 90 min)."""
+    depois. O Spark guarda as previsões em estado até a chegada aparecer (até 90 min).
+
+    A condição do JOIN só usa colunas com watermark (observed_ts e arrival_ts), para o Spark
+    conseguir calcular quando apagar previsões velhas da memória. A regra "chegada perto do
+    horário PREVISTO" usa predicted_ts (sem watermark), então vira um FILTRO DEPOIS do join.
+    Como o join é inner, o resultado é o mesmo, e a limpeza de memória continua funcionando."""
     p = preds.withWatermark("observed_ts", "2 hours").alias("p")
     a = (arrivals.withWatermark("arrival_ts", "2 hours")
          .select(F.col("line_code").alias("a_line"), F.col("vehicle_id").alias("a_vehicle"),
@@ -136,9 +146,13 @@ def join_predictions_with_arrivals(preds: DataFrame, arrivals: DataFrame) -> Dat
             & (F.col("p.stop_id") == F.col("a.a_stop"))
             & (F.col("a.arrival_ts") >= F.col("p.observed_ts"))
             & (F.col("a.arrival_ts") <= F.col("p.observed_ts") + F.expr("INTERVAL 90 MINUTES")))
+    near_predicted = (
+        (F.col("arrival_ts") >= F.col("predicted_ts") - F.expr(f"INTERVAL {MATCH_BEFORE_PREDICTED}"))
+        & (F.col("arrival_ts") <= F.col("predicted_ts") + F.expr(f"INTERVAL {MATCH_AFTER_PREDICTED}")))
     return (p.join(a, cond, "inner")
             .select("p.line_code", "p.vehicle_id", "p.stop_id", "p.stop_name", "p.observed_ts", "p.predicted_ts",
-                    "a.arrival_ts", "a.in_corridor", "a.min_dist_m",
-                    (F.unix_timestamp("a.arrival_ts") - F.unix_timestamp("p.observed_ts")).alias("horizon_s"),
-                    (F.unix_timestamp("p.predicted_ts") - F.unix_timestamp("a.arrival_ts")).alias("official_error_s"))
+                    "a.arrival_ts", "a.in_corridor", "a.min_dist_m")
+            .where(near_predicted)
+            .withColumn("horizon_s", F.unix_timestamp("arrival_ts") - F.unix_timestamp("observed_ts"))
+            .withColumn("official_error_s", F.unix_timestamp("predicted_ts") - F.unix_timestamp("arrival_ts"))
             .withColumn("dt", F.date_format(F.from_utc_timestamp("arrival_ts", SP_TZ), "yyyy-MM-dd")))

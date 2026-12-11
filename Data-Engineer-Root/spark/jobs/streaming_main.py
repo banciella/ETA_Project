@@ -1,12 +1,17 @@
-"""App Spark Structured Streaming: Kafka -> Bronze -> Silver -> Gold.
+"""App Spark Structured Streaming: Kafka -> Bronze -> Silver.
 
-Roda 6 consultas (queries) contínuas dentro de UMA aplicação Spark (economiza RAM):
-  1. bronze_raw           Kafka (3 tópicos) -> data/bronze/raw          (cópia fiel, pra reprocessar)
-  2. silver_positions     Kafka -> data/silver/positions                (1 linha por ônibus/GPS)
-  3. silver_predictions   Kafka -> data/silver/predictions              (1 linha por previsão)
+Roda 5 consultas (queries) contínuas dentro de UMA aplicação Spark (economiza RAM):
+
+  1. bronze_raw           Kafka (3 tópicos) -> data/bronze/raw (cópia fiel, pra reprocessar)
+  2. silver_positions     Kafka -> data/silver/positions (1 linha por ônibus/GPS)
+  3. silver_predictions   Kafka -> data/silver/predictions (1 linha por previsão)
   4. silver_weather       Kafka -> data/silver/weather
   5. silver_arrivals      silver/positions -> data/silver/stop_arrivals (chegada real nas paradas)
-  6. gold_pred_vs_actual  silver/predictions + silver/stop_arrivals -> data/gold/prediction_vs_actual
+
+O GOLD (previsão x chegada real) NÃO roda mais aqui: ele é calculado em lote pelo
+gold_pred_batch.py. Em streaming, o join precisava guardar estado na memória e o Spark
+não conseguia limpar esse estado (aviso "Cannot evaluate expression: predicted_ts").
+
 Linhas ruins vão para data/dead_letter/<tabela>. Checkpoints em data/_checkpoints.
 """
 import json
@@ -21,6 +26,10 @@ import transforms as T
 DATA = os.getenv("DATA_DIR", "/data")
 CONFIG = os.getenv("CONFIG_DIR", "/app/config")
 KAFKA = os.getenv("KAFKA_BOOTSTRAP", "kafka:29092")
+# Quantas mensagens do Kafka cada rodada lê, no máximo. A cidade inteira entra a ~2.000 mensagens por
+# minuto; o bronze (rodada de 60 s) com 2.000 nunca alcançava a entrada. Se faltar memória, reduza.
+BRONZE_MAX_OFFSETS = 20000
+POSITIONS_MAX_OFFSETS = 10000
 TOPICS = {"positions": "sptrans.positions.raw", "predictions": "sptrans.predictions.raw",
           "weather": "weather.current.raw"}
 
@@ -29,13 +38,13 @@ def path(*p):
     return os.path.join(DATA, *p)
 
 
-def kafka_stream(spark, topics):
+def kafka_stream(spark, topics, max_offsets=2000):
     return (spark.readStream.format("kafka")
             .option("kafka.bootstrap.servers", KAFKA)
             .option("subscribe", ",".join(topics))
             .option("startingOffsets", "earliest")
             .option("failOnDataLoss", "false")
-            .option("maxOffsetsPerTrigger", 2000)
+            .option("maxOffsetsPerTrigger", max_offsets)
             .load())
 
 
@@ -47,7 +56,7 @@ def silver_writer(name, valid_cols):
         good = batch_df.where(F.col("dq_error").isNull())
         (bad.select("event_id", "dq_error", "raw", F.lit(batch_id).alias("batch_id"),
                     F.current_timestamp().alias("written_at"))
-         .write.mode("append").parquet(path("dead_letter", name)))
+            .write.mode("append").parquet(path("dead_letter", name)))
         good.select(*valid_cols).write.mode("append").partitionBy("dt").parquet(path("silver", name))
         batch_df.unpersist()
     return _write
@@ -77,7 +86,7 @@ def main():
         os.makedirs(path(*d), exist_ok=True)
 
     # 1) BRONZE: guarda tudo como chegou
-    (kafka_stream(spark, TOPICS.values())
+    (kafka_stream(spark, TOPICS.values(), max_offsets=BRONZE_MAX_OFFSETS)
      .select("topic", "partition", "offset", F.col("timestamp").alias("kafka_ts"),
              F.col("key").cast("string").alias("key"), F.col("value").cast("string").alias("value"),
              F.date_format("timestamp", "yyyy-MM-dd").alias("dt"))
@@ -86,8 +95,8 @@ def main():
      .partitionBy("topic", "dt").trigger(processingTime="60 seconds").start())
 
     # 2-4) SILVER: parse + dedup (com watermark) + dead-letter
-    def silver(name, topic, explode_fn, ts_col, valid_cols, trigger):
-        df = explode_fn(T.parse_envelope(kafka_stream(spark, [topic])))
+    def silver(name, topic, explode_fn, ts_col, valid_cols, trigger, max_offsets=2000):
+        df = explode_fn(T.parse_envelope(kafka_stream(spark, [topic], max_offsets)))
         df = df.withWatermark(ts_col, "15 minutes").dropDuplicatesWithinWatermark(["dedup_key"])
         df = df.withColumn("dt", dt_col(F.col(ts_col)))
         (df.writeStream.queryName(f"silver_{name}").foreachBatch(silver_writer(name, valid_cols))
@@ -95,7 +104,8 @@ def main():
          .trigger(processingTime=trigger).start())
 
     silver("positions", TOPICS["positions"], T.explode_positions, "fetched_ts",
-           [f.name for f in S.SILVER_POSITIONS.fields], "30 seconds")
+           [f.name for f in S.SILVER_POSITIONS.fields], "30 seconds",
+           max_offsets=POSITIONS_MAX_OFFSETS)
     silver("predictions", TOPICS["predictions"], T.explode_predictions, "observed_ts",
            [f.name for f in S.SILVER_PREDICTIONS.fields], "60 seconds")
     silver("weather", TOPICS["weather"], T.explode_weather, "fetched_ts",
@@ -110,15 +120,6 @@ def main():
      .option("path", path("silver", "stop_arrivals"))
      .option("checkpointLocation", path("_checkpoints", "silver_arrivals"))
      .partitionBy("dt").trigger(processingTime="60 seconds").start())
-
-    # 6) GOLD: previsão oficial x chegada real
-    preds = spark.readStream.schema(S.SILVER_PREDICTIONS).option("maxFilesPerTrigger", 50).parquet(path("silver", "predictions"))
-    arrs = spark.readStream.schema(S.SILVER_ARRIVALS).option("maxFilesPerTrigger", 50).parquet(path("silver", "stop_arrivals"))
-    (T.join_predictions_with_arrivals(preds, arrs)
-     .writeStream.queryName("gold_pred_vs_actual").outputMode("append").format("parquet")
-     .option("path", path("gold", "prediction_vs_actual"))
-     .option("checkpointLocation", path("_checkpoints", "gold_pred_vs_actual"))
-     .partitionBy("dt").trigger(processingTime="2 minutes").start())
 
     print("Streaming no ar. Queries:", [q.name for q in spark.streams.active], flush=True)
     spark.streams.awaitAnyTermination()
