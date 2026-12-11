@@ -1,0 +1,24 @@
+{
+  "train_rows": 7316,
+  "test_rows": 1829,
+  "baseline": {
+    "mae_s": 51.4,
+    "p90_abs_s": 99.0
+  },
+  "model": {
+    "mae_s": 43.4,
+    "p90_abs_s": 89.6
+  },
+  "gain_vs_baseline_pct": 15.6,
+  "features": [
+    "distance_m",
+    "hour_local",
+    "is_peak",
+    "is_raining",
+    "precipitation_mm",
+    "temperature_c",
+    "segment_in_corridor",
+    "pair_median_s",
+    "line_code"
+  ]
+}
